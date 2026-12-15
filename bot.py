@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Telegram bot that downloads YouTube/SoundCloud audio as MP3."""
 
+import asyncio
 import logging
 import os
 import re
@@ -16,6 +17,7 @@ from telegram.ext import (
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -122,38 +124,41 @@ async def search_youtube(query: str, page: int = 1) -> list:
         logger.debug(f"Search query = '{search_query}'")
         logger.debug(f"Page = {page}, Count = {search_count}")
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            result = ydl.extract_info(search_query, download=False)
-            logger.debug(f"Result type = {type(result)}")
+        def _extract():
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                return ydl.extract_info(search_query, download=False)
 
-            if isinstance(result, list):
-                logger.debug(f"Got list with {len(result)} items")
-            elif result and 'entries' in result:
-                logger.debug(f"Got playlist with {len(result['entries'])} entries")
-            else:
-                logger.debug(f"Got unexpected result: {result}")
+        result = await asyncio.to_thread(_extract)
+        logger.debug(f"Result type = {type(result)}")
 
-            # Handle different result formats
-            entries = []
-            if isinstance(result, list):
-                # Direct list of videos
-                for entry in result[:5]:
-                    if entry and entry.get('url'):
-                        entries.append(_entry_to_dict(entry))
-            elif result and 'entries' in result:
-                # Playlist format with entries
-                for entry in result['entries'][:5]:
-                    if entry and entry.get('url'):
-                        entries.append(_entry_to_dict(entry))
+        if isinstance(result, list):
+            logger.debug(f"Got list with {len(result)} items")
+        elif result and 'entries' in result:
+            logger.debug(f"Got playlist with {len(result['entries'])} entries")
+        else:
+            logger.debug(f"Got unexpected result: {result}")
 
-            return entries
+        # Handle different result formats
+        entries = []
+        if isinstance(result, list):
+            # Direct list of videos
+            for entry in result[:5]:
+                if entry and entry.get('url'):
+                    entries.append(_entry_to_dict(entry))
+        elif result and 'entries' in result:
+            # Playlist format with entries
+            for entry in result['entries'][:5]:
+                if entry and entry.get('url'):
+                    entries.append(_entry_to_dict(entry))
+
+        return entries
 
     except Exception as e:
         logger.error(f"Error searching YouTube for '{query}': {e}")
         return []
 
-async def download_audio(url: str) -> str:
-    """Download audio from YouTube or SoundCloud URL and return the file path."""
+def _download_audio_sync(url: str) -> str:
+    """Blocking yt-dlp download; run via asyncio.to_thread."""
     # Create Downloads directory if it doesn't exist
     downloads_dir = os.path.join(os.path.dirname(__file__), 'Downloads')
     os.makedirs(downloads_dir, exist_ok=True)
@@ -192,6 +197,11 @@ async def download_audio(url: str) -> str:
     except Exception as e:
         logger.error(f"Error downloading {url}: {e}")
         raise Exception(f"خطأ في التحميل: {str(e)}")
+
+
+async def download_audio(url: str) -> str:
+    """Download audio without blocking the event loop / polling."""
+    return await asyncio.to_thread(_download_audio_sync, url)
 
 async def _run_search(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str) -> None:
     """Search for a song and show the results keyboard in the same chat."""
@@ -332,9 +342,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     url = text
 
-    # Check if it's a YouTube or SoundCloud URL
+    # Private chat: plain text is a song search, a URL is a download.
     if not ('youtube.com' in url or 'youtu.be' in url or 'soundcloud.com' in url):
-        await message.reply_text("هذا الرابط مو من يوتيوب أو ساوندكلاود. أرسل رابط صحيح.")
+        await _run_search(update, context, text)
         return
 
     # Send initial message
@@ -367,6 +377,31 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await processing_msg.edit_text(f"❌ حدث خطأ: {str(e)}")
         logger.error(f"Error in handle_message: {e}")
 
+async def _log_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # Log every received update (type/chat only, no content).
+    msg = update.effective_message
+    chat_type = msg.chat.type if msg and msg.chat else "none"
+    kind = "callback" if update.callback_query else ("text" if msg and msg.text else "other")
+    logger.info("Update received: id=%s chat_type=%s kind=%s", update.update_id, chat_type, kind)
+
+
+async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.exception("Unhandled error while processing update: %s", context.error)
+
+
+async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    # /start usage instructions.
+    await update.message.reply_text(
+        "🎵 أرسل اسم أغنية للبحث، أو رابط يوتيوب/ساوندكلاود للتحميل.\n"
+        f"في المجموعات: @{context.bot.username} اسم الأغنية"
+    )
+
+
+async def _post_init(application: Application) -> None:
+    me = await application.bot.get_me()
+    logger.info("Polling as @%s (id=%s)", me.username, me.id)
+
+
 def main() -> None:
     """Start the bot."""
     if not BOT_TOKEN:
@@ -374,16 +409,19 @@ def main() -> None:
         return
 
     # Create the Application
-    application = Application.builder().token(BOT_TOKEN).build()
+    application = Application.builder().token(BOT_TOKEN).post_init(_post_init).build()
 
     # Add handlers
+    application.add_handler(TypeHandler(Update, _log_update), group=-1)
+    application.add_error_handler(_on_error)
+    application.add_handler(CommandHandler("start", handle_start))
     application.add_handler(CommandHandler("search", handle_search))
     application.add_handler(CallbackQueryHandler(handle_callback))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     # Start the bot
     logger.info("Bot started...")
-    application.run_polling()
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == '__main__':
     main()
