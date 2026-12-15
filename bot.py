@@ -3,6 +3,7 @@
 
 import logging
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -192,13 +193,8 @@ async def download_audio(url: str) -> str:
         logger.error(f"Error downloading {url}: {e}")
         raise Exception(f"خطأ في التحميل: {str(e)}")
 
-async def handle_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /search command."""
-    if not context.args:
-        await update.message.reply_text("🔍 استخدم: /search <اسم الأغنية>")
-        return
-
-    query = " ".join(context.args)
+async def _run_search(update: Update, context: ContextTypes.DEFAULT_TYPE, query: str) -> None:
+    """Search for a song and show the results keyboard in the same chat."""
     search_msg = await update.message.reply_text(f"🔍 جاري البحث عن: {query}...")
 
     try:
@@ -210,15 +206,42 @@ async def handle_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
         reply_markup = _results_keyboard(results, next_page=2)
 
-        # Store search context
+        # Store search context (chat_data lets anyone in a group page through)
         context.user_data['current_query'] = query
         context.user_data['current_page'] = 1
+        context.chat_data['current_query'] = query
 
         await search_msg.edit_text(f"✨ اختر الأغنية المطلوبة:\n\n🎵 نتائج البحث عن: {query}", reply_markup=reply_markup)
 
     except Exception as e:
         await search_msg.edit_text(f"❌ حدث خطأ في البحث: {str(e)}")
         logger.error(f"Error in search: {e}")
+
+
+async def handle_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /search command."""
+    if not context.args:
+        await update.message.reply_text("🔍 استخدم: /search <اسم الأغنية>")
+        return
+
+    await _run_search(update, context, " ".join(context.args))
+
+
+def _extract_mention_query(message, bot_username: str, bot_id: int):
+    """Return the text after mentioning the bot, or None if not mentioned."""
+    text = message.text or ""
+    for entity in message.entities or []:
+        if entity.type == "mention":
+            mention = text[entity.offset:entity.offset + entity.length]
+            if bot_username and mention.lower() == f"@{bot_username}".lower():
+                return (text[:entity.offset] + text[entity.offset + entity.length:]).strip()
+        elif entity.type == "text_mention" and entity.user and entity.user.id == bot_id:
+            return (text[:entity.offset] + text[entity.offset + entity.length:]).strip()
+    if bot_username:
+        match = re.search(rf"@{re.escape(bot_username)}\b", text, re.IGNORECASE)
+        if match:
+            return (text[:match.start()] + text[match.end():]).strip()
+    return None
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle inline keyboard callbacks."""
@@ -233,7 +256,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     if data.startswith("more_"):
         page_num = int(data[5:])  # Remove "more_" prefix
-        query_text = context.user_data.get('current_query', '')
+        query_text = context.user_data.get('current_query') or context.chat_data.get('current_query', '')
 
         try:
             results = await search_youtube(query_text, page_num)
@@ -286,10 +309,28 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     message = update.message
 
     if not (message and message.text):
-        await message.reply_text("أرسل رابط يوتيوب أو ساوندكلاود فقط.")
+        if message:
+            await message.reply_text("أرسل رابط يوتيوب أو ساوندكلاود فقط.")
         return
 
-    url = message.text.strip()
+    text = message.text.strip()
+
+    # In groups, only respond when the bot is mentioned: "@bot song name"
+    if message.chat.type in ("group", "supergroup"):
+        mention_query = _extract_mention_query(message, context.bot.username, context.bot.id)
+        if mention_query is None:
+            return
+        if not mention_query:
+            await message.reply_text(
+                f"🔍 منشنّي واكتب اسم الأغنية، مثال: @{context.bot.username} اسم الأغنية"
+            )
+            return
+        text = mention_query
+        if not ('youtube.com' in text or 'youtu.be' in text or 'soundcloud.com' in text):
+            await _run_search(update, context, text)
+            return
+
+    url = text
 
     # Check if it's a YouTube or SoundCloud URL
     if not ('youtube.com' in url or 'youtu.be' in url or 'soundcloud.com' in url):

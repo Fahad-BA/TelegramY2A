@@ -14,6 +14,7 @@ A Telegram bot that downloads audio from YouTube and SoundCloud links and lets y
 
 - 🔗 **Direct URL Download** — Send a YouTube or SoundCloud link, get an MP3 back
 - 🔍 **YouTube Search** — Use `/search <song name>` to browse 5 results at a time with inline buttons
+- 👥 **Group Mentions** — In a group, mention the bot with a song name or a link, no command needed
 - 📄 **Paginated Results** — Load more results with a single tap
 - ⏱️ **Duration Guard** — Rejects videos longer than 7 minutes (configurable)
 - 🎧 **192 kbps MP3 Output** — Converted via FFmpeg for consistent quality
@@ -83,6 +84,17 @@ Send any YouTube or SoundCloud URL as a plain message — the bot downloads and 
 ```
 
 The bot returns 5 inline results. Tap a button to download, or tap **➡️ المزيد** for more results.
+
+### In Groups
+
+Add the bot to a group and mention it — no command needed:
+
+```
+@YourBot song name
+@YourBot https://youtu.be/VIDEO_ID
+```
+
+The bot searches (or downloads the link) and replies in the same group. Messages without a mention are ignored.
 
 ### Run as a systemd Service (Production)
 
